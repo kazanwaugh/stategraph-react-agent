@@ -1,0 +1,11 @@
+# Review excerpt from the initial design. It is not a runtime module.
+import hashlib
+
+def preliminary_hash(name, args):
+    return hashlib.sha256(f"{name}:{args}".encode()).hexdigest()
+
+def after_decision(state, decision):
+    if decision == "REJECTED":
+        state["messages"].append({"role": "tool", "content": "Denied"})
+        return "agent_node"
+    return "tool_executor"
