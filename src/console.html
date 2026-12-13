@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Event Ops Desk</title>
+<style>
+:root { color-scheme: dark; --ink:#eaf4f5; --muted:#b0c6cd; --border:#31505a; --mint:#89eed8; --gold:#ffd487 }
+* { box-sizing:border-box }
+body { margin:0; background:#0a1720; color:var(--ink); font:16px system-ui,sans-serif }
+main { max-width:1240px; margin:auto; padding:32px 22px }
+header { border-bottom:1px solid var(--border); margin-bottom:14px }
+h1 { font-size:clamp(2rem,5vw,4rem); margin:0 }
+h2 { font-size:1.16rem; margin:0 0 12px }
+p,label { color:var(--muted) }
+.grid { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr); gap:18px }
+section { background:#142731; border:1px solid var(--border); padding:18px; border-radius:14px; margin:12px 0 }
+input,select,textarea,button { font:inherit; padding:8px 10px; border:1px solid var(--border); border-radius:7px }
+textarea,input { width:100%; margin:7px 0; background:#0c1e27 }
+button { background:#1b3d45; color:var(--mint); cursor:pointer; margin:4px 4px 4px 0 }
+button.primary { background:var(--mint); color:#0b2a2a; font-weight:700 }
+button.reject { color:#ffd2bb }
+button:disabled { opacity:.55; cursor:wait }
+select { background:#0c1e27; max-width:100% }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.86rem }
+#approval { border:1px solid var(--gold) }
+#approval h2,#approval-risk { color:var(--gold) }
+#status { min-height:24px; color:var(--gold) }
+#messages { max-height:280px; overflow:auto }
+.msg { border-top:1px solid var(--border); padding:9px 0; line-height:1.45 }
+.msg span { color:var(--mint); font-weight:700; padding-right:7px }
+#trace { padding-left:23px; margin:0; max-height:300px; overflow:auto }
+#trace li { padding:5px 0; line-height:1.4; color:var(--muted) }
+#trace strong { color:var(--ink) }
+#graph-status { color:var(--mint); font-weight:700 }
+@media(max-width:780px) { .grid { display:block } }
+</style>
+<main>
+<header>
+<h1>Live Event Ops Desk</h1>
+<p>State graph simulation for a livestream production crew. All tools use fictional records.</p>
+</header>
+<div class="grid"><div>
+<section>
+<h2>Operator console</h2>
+<label for="thread">Thread ID</label>
+<input id="thread" spellcheck="false">
+<button id="load">Load thread</button><button id="fresh">New thread</button>
+<label for="mode">Planner</label>
+<select id="mode"><option value="offline">Offline simulation</option><option value="openai">OpenAI planner</option></select>
+<textarea id="prompt" rows="3" aria-label="Operator request" placeholder="Type a request or select an example below."></textarea>
+<button class="primary" id="run">Run request</button>
+<div id="examples" aria-label="Example requests">
+<button data-prompt="Check the error rate for livestream-ingest.">Metrics</button>
+<button data-prompt="Check it again.">Follow-up</button>
+<button data-prompt="Scale livestream-ingest to 8 replicas.">Scale</button>
+<button data-prompt="Transfer $1,500 to V-8812.">Transfer</button>
+</div>
+<div id="status" role="status"></div>
+<div id="messages" aria-label="Conversation"></div>
+</section>
+<section id="approval" hidden>
+<h2>Human approval required</h2>
+<p id="approval-risk"></p>
+<pre id="approval-args"></pre>
+<button class="primary" id="approve">Approve action</button>
+<button class="reject" id="reject">Reject action</button>
+</section>
+</div><div>
+<section><h2>Graph inspector</h2><p id="graph-status" aria-live="polite"></p>
+<ol id="trace"></ol><details><summary>Checkpoint JSON</summary><pre id="checkpoint"></pre></details>
+</section>
+<section><h2>Circuit breaker workbench</h2>
+<label for="diagnostic">Controlled failure pattern</label>
+<select id="diagnostic"><option value="repeat">Repeat identical call</option><option value="limit">Try distinct calls</option></select>
+<button id="probe">Run diagnostic</button>
+</section>
+</div></div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+let state;
+let activeThread;
+const idPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+function endpoint(kind="") { return "/api/threads/" + encodeURIComponent(activeThread) + kind; }
+async function api(path, data) {
+  const response = await fetch(path, data === undefined ? {cache:"no-store"} : {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)
+  });
+  const payload = await response.json();
+  if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "The request could not be processed.");
+  return payload;
+}
+function display(data) {
+  state = data;
+  const ticket = data.pending_approval;
+  el("approval").hidden = !ticket;
+  if (ticket) {
+    el("approval-risk").textContent = ticket.risk;
+    el("approval-args").textContent = ticket.call.name + "\n" + JSON.stringify(ticket.call.args, null, 2)
+      + (ticket.call.args.amount_cents ? "\nAmount: $" + (ticket.call.args.amount_cents / 100).toFixed(2) : "");
+  }
+  el("graph-status").textContent = data.next + " · " + data.outcome + " · Cycle " + data.iteration_count + " / 6";
+  el("checkpoint").textContent = JSON.stringify(data, null, 2);
+  el("trace").replaceChildren();
+  for (const item of data.trace) {
+    const li = document.createElement("li"), strong = document.createElement("strong");
+    strong.textContent = item.node;
+    li.append(strong, " — " + item.detail);
+    el("trace").append(li);
+  }
+  el("messages").replaceChildren();
+  for (const msg of data.messages) {
+    const div = document.createElement("div"), label = document.createElement("span");
+    div.className = "msg";
+    label.textContent = msg.role;
+    div.append(label,msg.content);
+    el("messages").append(div);
+  }
+  el("messages").scrollTop = el("messages").scrollHeight;
+}
+async function action(task) {
+  el("status").textContent = "";
+  const buttons = ["load","fresh","run","probe","approve","reject"];
+  buttons.forEach(id => el(id).disabled = true);
+  try { await task(); }
+  catch(error) { el("status").textContent = error.message; }
+  finally { buttons.forEach(id => el(id).disabled = false); }
+}
+async function load(thread) {
+  if (!idPattern.test(thread)) throw new Error("Enter a thread UUID or click New thread.");
+  const loaded = await api("/api/threads/" + encodeURIComponent(thread));
+  activeThread = thread;
+  el("thread").value = thread;
+  localStorage.setItem("ops-thread", thread);
+  display(loaded);
+}
+el("load").onclick = () => action(() => load(el("thread").value.trim()));
+el("fresh").onclick = () => action(() => load(crypto.randomUUID()));
+el("run").onclick = () => action(async () => {
+  display(await api(endpoint("/requests"),{prompt:el("prompt").value,mode:el("mode").value}));
+});
+el("probe").onclick = () => action(async () => {
+  display(await api(endpoint("/requests"),{prompt:"Run the diagnostic workbench.",diagnostic:el("diagnostic").value}));
+});
+for (const [button,choice] of [["approve","APPROVED"],["reject","REJECTED"]]) {
+  el(button).onclick = () => action(async () => {
+    display(await api(endpoint("/decisions"),{ticket_id:state.pending_approval.ticket_id,choice}));
+  });
+}
+for (const button of document.querySelectorAll("[data-prompt]")) {
+  button.onclick = () => { el("prompt").value = button.dataset.prompt; el("prompt").focus(); };
+}
+const lastThread = localStorage.getItem("ops-thread") || "";
+action(() => load(idPattern.test(lastThread) ? lastThread : crypto.randomUUID()));
+</script>
